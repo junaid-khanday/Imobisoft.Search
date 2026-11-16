@@ -28,6 +28,12 @@ public enum SearchOperator
 
     /// <summary>Any clause may match.</summary>
     Or,
+
+    /// <summary>
+    /// Legacy: the exact phrase. Kept so profiles saved with it still load and still match as a
+    /// phrase; the backoffice now turns it into <see cref="MatchingRules.AllTermsMustMatch"/>.
+    /// </summary>
+    Phrase,
 }
 
 /// <summary>A single searchable field and how much it counts towards relevance.</summary>
@@ -81,8 +87,9 @@ public sealed class MatchingRules
         new Dictionary<string, IList<string>>(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>
-    /// When a query has several words, require every word to match somewhere in the document
-    /// rather than just one of them.
+    /// Exact phrase: only documents containing the whole search, word for word and in the order
+    /// typed. "my home" finds "my home" and never "my" or "home" on their own. Overrides
+    /// <see cref="DefaultOperator"/>.
     /// </summary>
     public bool AllTermsMustMatch { get; set; }
 

@@ -35,6 +35,12 @@ internal sealed class SearchPlan
     /// <summary>The term after trimming, stop word removal and synonym expansion.</summary>
     public IReadOnlyList<IReadOnlyList<string>> TermGroups { get; init; } = Array.Empty<IReadOnlyList<string>>();
 
+    /// <summary>
+    /// The words to match side by side, in order, when the profile's operator is Phrase. Empty for
+    /// any other operator. Highlighting marks the phrase as a whole rather than each word.
+    /// </summary>
+    public IReadOnlyList<string> PhraseWords { get; init; } = Array.Empty<string>();
+
     public IReadOnlyList<IndexQueryPlan> Indexes { get; init; } = Array.Empty<IndexQueryPlan>();
 
     /// <summary>Umbraco node ids the results must sit under. Empty means no subtree restriction.</summary>

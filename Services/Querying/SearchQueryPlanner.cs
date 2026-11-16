@@ -14,6 +14,22 @@ internal sealed class SearchQueryPlanner
     /// <summary>Upper bound on the fetch window, so a badly configured profile cannot pull an entire index into memory.</summary>
     private const int AbsoluteMaxFetch = 5000;
 
+    /// <summary>Punctuation a visitor types around words - "ecom?" is a search for ecom.</summary>
+    private static readonly char[] WordPunctuation = { '?', '!', '.', ',', ';', ':', '"', '\'', '(', ')', '[', ']' };
+
+    /// <summary>
+    /// Question and filler words ignored whenever the search has other words in it. Applied on top
+    /// of the profile's own stop words (Matching > Stop Words).
+    /// </summary>
+    private static readonly HashSet<string> CommonWords = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "a", "an", "and", "are", "as", "at", "be", "but", "by", "can", "do", "does", "for", "from",
+        "has", "have", "how", "i", "if", "in", "into", "is", "it", "its", "me", "my", "of", "on",
+        "or", "our", "so", "than", "that", "the", "their", "them", "then", "there", "these", "they",
+        "this", "to", "us", "was", "we", "were", "what", "when", "where", "which", "who", "whom",
+        "why", "will", "with", "you", "your",
+    };
+
     /// <summary>Fields used when a profile has named none and the index reports nothing searchable.</summary>
     private static readonly string[] FallbackFields =
     {
@@ -60,6 +76,12 @@ internal sealed class SearchQueryPlanner
         }
 
         IReadOnlyList<IReadOnlyList<string>> termGroups = BuildTermGroups(term, matching, notes);
+
+        // Phrase: the words exactly as typed - "what" and "is" included, since they are part of the
+        // phrase - matched side by side and in order.
+        IReadOnlyList<string> phraseWords = (matching.AllTermsMustMatch || matching.DefaultOperator == SearchOperator.Phrase) && !browse
+            ? PhraseWordsOf(term)
+            : Array.Empty<string>();
 
         // Browse mode legitimately produces no term groups - there was no term. Only a real
         // search whose every word was a stop word deserves the block.
@@ -108,7 +130,7 @@ internal sealed class SearchQueryPlanner
 
         foreach (var indexName in indexNames)
         {
-            IndexQueryPlan? plan = BuildIndexPlan(indexName, rules, matching, termGroups, cultures, rootIds, browse, typeClause);
+            IndexQueryPlan? plan = BuildIndexPlan(indexName, rules, matching, termGroups, phraseWords, cultures, rootIds, browse, typeClause);
 
             if (plan is not null)
             {
@@ -129,6 +151,7 @@ internal sealed class SearchQueryPlanner
         {
             Rules = rules,
             TermGroups = termGroups,
+            PhraseWords = phraseWords,
             Indexes = indexPlans,
             RootNodeIds = rootIds,
             ExcludedNodeIds = excludedIds,
@@ -143,6 +166,7 @@ internal sealed class SearchQueryPlanner
         SearchRuleSet rules,
         MatchingRules matching,
         IReadOnlyList<IReadOnlyList<string>> termGroups,
+        IReadOnlyList<string> phraseWords,
         IReadOnlyList<string> cultures,
         IReadOnlySet<int> rootIds,
         bool browse,
@@ -154,6 +178,21 @@ internal sealed class SearchQueryPlanner
 
         var resolvedFieldNames = new List<string>();
         var fieldClauses = new List<string>();
+
+        // The operator joins the visitor's words, never the fields. "AND" means every word has to
+        // be found - in any of the searchable fields - not that the whole term has to appear in
+        // every field at once, which almost no document satisfies and left AND returning nothing.
+        var phrase = phraseWords.Count > 0;
+        var strict = !phrase && matching.DefaultOperator == SearchOperator.And;
+
+        // Strict: one bucket per word, holding that word's clause for every field.
+        var wordClauses = termGroups.Select(_ => new List<string>()).ToList();
+
+        // Phrase: field:"what is ecom" - the words side by side, in order. No prefix or fuzzy
+        // expansion: a phrase is asked for exactly.
+        var phraseClause = phrase
+            ? "\"" + string.Join(" ", phraseWords.Select(LuceneSyntax.EscapeTerm)) + "\""
+            : string.Empty;
 
         if (!browse)
         {
@@ -170,17 +209,58 @@ internal sealed class SearchQueryPlanner
                         continue;
                     }
 
-                    var termClause = BuildTermClause(termGroups, rule.MatchMode, matching);
+                    var escapedField = LuceneSyntax.EscapeFieldName(fieldName);
+                    var contributed = false;
 
-                    if (string.IsNullOrEmpty(termClause))
+                    if (phrase)
                     {
-                        continue;
+                        fieldClauses.Add(LuceneSyntax.Boost($"{escapedField}:{phraseClause}", rule.Boost));
+                        contributed = true;
+                    }
+                    else if (strict)
+                    {
+                        for (var i = 0; i < termGroups.Count; i++)
+                        {
+                            var wordClause = BuildTermClause(new[] { termGroups[i] }, rule.MatchMode, matching);
+
+                            if (string.IsNullOrEmpty(wordClause))
+                            {
+                                continue;
+                            }
+
+                            wordClauses[i].Add(LuceneSyntax.Boost(
+                                $"{escapedField}:{LuceneSyntax.Group(wordClause)}",
+                                rule.Boost));
+                            contributed = true;
+                        }
+                    }
+                    else
+                    {
+                        var termClause = BuildTermClause(termGroups, rule.MatchMode, matching);
+
+                        if (!string.IsNullOrEmpty(termClause))
+                        {
+                            fieldClauses.Add(LuceneSyntax.Boost(
+                                $"{escapedField}:{LuceneSyntax.Group(termClause)}",
+                                rule.Boost));
+                            contributed = true;
+                        }
                     }
 
-                    var clause = $"{LuceneSyntax.EscapeFieldName(fieldName)}:{LuceneSyntax.Group(termClause)}";
-                    fieldClauses.Add(LuceneSyntax.Boost(clause, rule.Boost));
-                    resolvedFieldNames.Add(fieldName);
+                    if (contributed)
+                    {
+                        resolvedFieldNames.Add(fieldName);
+                    }
                 }
+            }
+
+            if (strict)
+            {
+                // Each word: found in any field. Then every word required.
+                fieldClauses = wordClauses
+                    .Where(c => c.Count > 0)
+                    .Select(c => LuceneSyntax.Group(LuceneSyntax.Join(c, "OR")))
+                    .ToList();
             }
         }
 
@@ -189,7 +269,7 @@ internal sealed class SearchQueryPlanner
             return null;
         }
 
-        var matchOperator = matching.DefaultOperator == SearchOperator.And ? "AND" : "OR";
+        var matchOperator = strict ? "AND" : "OR";
         var parts = new List<string>();
 
         if (browse)
@@ -304,7 +384,11 @@ internal sealed class SearchQueryPlanner
         foreach (IReadOnlyList<string> group in termGroups)
         {
             var variants = group
-                .Select(word => LuceneSyntax.ApplyMatchMode(LuceneSyntax.EscapeTerm(word), mode, matching.Fuzziness))
+                // A multi-word synonym ("cacao beans") is a phrase. Sent as loose words it would match
+                // any page mentioning "beans".
+                .Select(word => word.Trim().Contains(' ')
+                    ? "\"" + string.Join(" ", word.Split(' ', StringSplitOptions.RemoveEmptyEntries).Select(LuceneSyntax.EscapeTerm)) + "\""
+                    : LuceneSyntax.ApplyMatchMode(LuceneSyntax.EscapeTerm(word), mode, matching.Fuzziness))
                 .Where(v => !string.IsNullOrEmpty(v))
                 .ToList();
 
@@ -475,6 +559,47 @@ internal sealed class SearchQueryPlanner
     /// Splits the term into words, drops stop words, and expands each surviving word with its
     /// synonyms. Each returned group is one word plus its alternatives.
     /// </summary>
+    /// <summary>
+    /// The words of a phrase search, exactly as typed and in order. Only surrounding punctuation is
+    /// removed - "what is ecom?" is the phrase "what is ecom". Nothing else is dropped, because
+    /// every word is part of the phrase.
+    /// </summary>
+    private static IReadOnlyList<string> PhraseWordsOf(string term)
+        => term
+            .Trim('"', '\'')
+            .Split(new[] { ' ', '\t', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries)
+            .Select(w => w.Trim(WordPunctuation))
+            .Where(w => w.Length > 0)
+            .ToList();
+
+    /// <summary>
+    /// The synonyms for a word, whatever case it was typed in. Keys are saved lower-case, and a
+    /// profile read back from the database loses the dictionary's case-insensitive comparer - so a
+    /// plain lookup missed "Cocoa" against a "cocoa" group.
+    /// </summary>
+    private static IList<string>? FindSynonyms(IDictionary<string, IList<string>> synonyms, string word)
+    {
+        if (synonyms.Count == 0)
+        {
+            return null;
+        }
+
+        if (synonyms.TryGetValue(word, out IList<string>? exact))
+        {
+            return exact;
+        }
+
+        foreach (KeyValuePair<string, IList<string>> group in synonyms)
+        {
+            if (string.Equals(group.Key.Trim(), word, StringComparison.OrdinalIgnoreCase))
+            {
+                return group.Value;
+            }
+        }
+
+        return null;
+    }
+
     private static IReadOnlyList<IReadOnlyList<string>> BuildTermGroups(
         string term,
         MatchingRules matching,
@@ -486,12 +611,26 @@ internal sealed class SearchQueryPlanner
 
         var words = term
             .Split(new[] { ' ', '\t', '\n', '\r' }, StringSplitOptions.RemoveEmptyEntries)
-            .Where(w => !stopWords.Contains(w))
+            .Select(w => w.Trim(WordPunctuation))
+            .Where(w => w.Length > 0 && !stopWords.Contains(w))
             .ToList();
 
         if (stopWords.Count > 0 && words.Count == 0)
         {
             notes.Add("Every word was a stop word.");
+        }
+
+        // "what is ecom" is a question about ecom. The question words carry no meaning of their
+        // own, and searched for they do harm: the index usually drops them, so the only way left
+        // to satisfy them is a prefix ("is" -> issued, island), which drags in unrelated results
+        // and, under AND, makes them required. Ignored only when something else is left - a search
+        // made of nothing but common words is still run as typed.
+        var meaningful = words.Where(w => !CommonWords.Contains(w)).ToList();
+
+        if (meaningful.Count > 0 && meaningful.Count < words.Count)
+        {
+            notes.Add("Ignored common words: " + string.Join(", ", words.Except(meaningful, StringComparer.OrdinalIgnoreCase)) + ".");
+            words = meaningful;
         }
 
         var groups = new List<IReadOnlyList<string>>();
@@ -500,7 +639,7 @@ internal sealed class SearchQueryPlanner
         {
             var variants = new List<string> { word };
 
-            if (matching.Synonyms.TryGetValue(word, out IList<string>? synonyms))
+            if (FindSynonyms(matching.Synonyms, word) is { } synonyms)
             {
                 variants.AddRange(synonyms.Where(s => !string.IsNullOrWhiteSpace(s)));
                 notes.Add($"Expanded '{word}' with {synonyms.Count} synonym(s).");

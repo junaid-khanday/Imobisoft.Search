@@ -204,6 +204,21 @@ public static class AiProviderCatalog
     }
 
     /// <summary>
+    /// Name fragments of models that cannot hold a conversation: safety classifiers, speech in or
+    /// out, embeddings, images, moderation. Providers list them beside their chat models.
+    /// </summary>
+    private static readonly string[] NonChatModelMarkers =
+    {
+        "guard", "whisper", "tts", "orpheus", "playai", "embed", "moderation", "transcribe",
+        "dall-e", "image", "audio", "realtime", "speech",
+    };
+
+    /// <summary>Whether a model id names a model that can write a text reply.</summary>
+    public static bool IsChatModel(string? modelId)
+        => !string.IsNullOrWhiteSpace(modelId)
+           && !NonChatModelMarkers.Any(marker => modelId.Contains(marker, StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
     /// Picks a model out of the list a provider actually returned, so adding a key is enough to get
     /// a working setup instead of leaving an editor to guess a slug.
     /// <para>
@@ -214,6 +229,10 @@ public static class AiProviderCatalog
     /// </summary>
     public static AiModelInfo? SuggestModel(AiProvider provider, IReadOnlyList<AiModelInfo> models)
     {
+        // Never suggest a model that cannot write text, however well its name matches a hint.
+        IReadOnlyList<AiModelInfo> chat = models.Where(m => IsChatModel(m.Id)).ToList();
+        models = chat.Count > 0 ? chat : models;
+
         if (models.Count == 0)
         {
             return null;

@@ -138,6 +138,9 @@ public sealed class SearchPageModelBuilder : ISearchPageModelBuilder
             // page behaves the same way as the header box.
             KeepSearchTerm = profile?.Rules.Matching.KeepSearchTerm ?? true,
 
+            MatchPhrase = profile is not null
+                && (profile.Rules.Matching.AllTermsMustMatch || profile.Rules.Matching.DefaultOperator == SearchOperator.Phrase),
+
             // What a result is allowed to call itself, so the page prints "News" where the profile
             // says so rather than the newsArticle alias.
             TypeLabels = profile?.Rules.Results.TypeLabels ?? new ResultTypeLabelRules(),

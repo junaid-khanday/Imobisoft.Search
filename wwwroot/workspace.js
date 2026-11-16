@@ -774,7 +774,12 @@ export class ImobisoftSearchWorkspace extends UmbElementMixin(LitElement) {
 
         if (!p.rules.matching) p.rules.matching = {};
         if (!p.rules.matching.fields) p.rules.matching.fields = [];
-        if (!p.rules.matching.defaultOperator) p.rules.matching.defaultOperator = 'or';
+        // PHRASE was briefly an operator of its own; it is now what All Terms Must Match does.
+        if (String(p.rules.matching.defaultOperator || '').toLowerCase() === 'phrase') {
+            p.rules.matching.defaultOperator = 'or';
+            p.rules.matching.allTermsMustMatch = true;
+        }
+        p.rules.matching.defaultOperator = this._operatorOf(p.rules.matching.defaultOperator);
         if (p.rules.matching.fuzziness === undefined) p.rules.matching.fuzziness = 0.8;
         if (p.rules.matching.minimumQueryLength === undefined) p.rules.matching.minimumQueryLength = 2;
         if (p.rules.matching.minimumScore === undefined) p.rules.matching.minimumScore = 0;
@@ -1156,7 +1161,7 @@ export class ImobisoftSearchWorkspace extends UmbElementMixin(LitElement) {
             };
         } else if (type === 'editMatchParameters') {
             this._sidePanelData = {
-                defaultOperator: this._currentProfile.rules?.matching?.defaultOperator || 'or',
+                defaultOperator: this._operatorOf(this._currentProfile.rules?.matching?.defaultOperator),
                 fuzziness: this._currentProfile.rules?.matching?.fuzziness ?? 0.8,
                 minimumQueryLength: this._currentProfile.rules?.matching?.minimumQueryLength ?? 2,
                 allTermsMustMatch: this._currentProfile.rules?.matching?.allTermsMustMatch || false,
@@ -1872,13 +1877,18 @@ export class ImobisoftSearchWorkspace extends UmbElementMixin(LitElement) {
         } else if (this._sidePanelType === 'manageFields') {
             this._currentProfile.rules.matching.fields = d.fields || [];
         } else if (this._sidePanelType === 'editMatchParameters') {
-            this._currentProfile.rules.matching.defaultOperator = d.defaultOperator || 'or';
+            this._currentProfile.rules.matching.defaultOperator = this._operatorOf(d.defaultOperator);
             this._currentProfile.rules.matching.fuzziness = parseFloat(d.fuzziness) || 0.8;
             this._currentProfile.rules.matching.minimumQueryLength = parseInt(d.minimumQueryLength) || 2;
             this._currentProfile.rules.matching.allTermsMustMatch = !!d.allTermsMustMatch;
             this._currentProfile.rules.matching.keepSearchTerm = d.keepSearchTerm !== false;
         } else if (this._sidePanelType === 'editStopWords') {
-            let words = d._wordsInput ? d._wordsInput.split('\n').map(s => s.trim().toLowerCase()).filter(Boolean) : (d.stopWords || []);
+            // The text box is the list. An empty box - after Clear All, or every line deleted - means
+            // "no stop words", and must not fall back to the list the panel opened with: that is
+            // what made clearing appear to save and then bring every word back.
+            let words = typeof d._wordsInput === 'string'
+                ? d._wordsInput.split('\n').map(s => s.trim().toLowerCase()).filter(Boolean)
+                : (d.stopWords || []);
             this._currentProfile.rules.matching.stopWords = Array.from(new Set(words));
         } else if (this._sidePanelType === 'manageSynonyms') {
             this._currentProfile.rules.matching.synonyms = d.synonyms || {};
@@ -1894,7 +1904,10 @@ export class ImobisoftSearchWorkspace extends UmbElementMixin(LitElement) {
             this._currentProfile.rules.ranking.recency.halfLifeDays = parseInt(d.halfLifeDays) || 90;
             this._currentProfile.rules.ranking.recency.weight = parseFloat(d.weight) || 0.5;
         } else if (this._sidePanelType === 'editBlockedTerms') {
-            let terms = d._termsInput ? d._termsInput.split('\n').map(s => s.trim().toLowerCase()).filter(Boolean) : (d.blockedTerms || []);
+            // Same as stop words: an emptied box means an empty list, not "keep the old one".
+            let terms = typeof d._termsInput === 'string'
+                ? d._termsInput.split('\n').map(s => s.trim().toLowerCase()).filter(Boolean)
+                : (d.blockedTerms || []);
             this._currentProfile.rules.ranking.blockedTerms = Array.from(new Set(terms));
         } else if (this._sidePanelType === 'editPaging') {
             if (!this._currentProfile.rules.results) this._currentProfile.rules.results = {};
@@ -2787,6 +2800,13 @@ export class ImobisoftSearchWorkspace extends UmbElementMixin(LitElement) {
         const input = this.renderRoot.querySelector('#imobisoft-ai-key');
         const key = (input?.value || '').trim();
 
+        // The masked key shown in the box is a picture of the saved one, not a key - saving it
+        // would replace a working key with dots.
+        if (key && this._aiStatus?.hasKey && key === this._aiKeyMask(this._aiStatus)) {
+            this._showToast("That key is already saved. Paste a new key to replace it.", "warning");
+            return;
+        }
+
         if (!key) {
             this._showToast("Paste an API key first.", "warning");
             return;
@@ -2800,7 +2820,7 @@ export class ImobisoftSearchWorkspace extends UmbElementMixin(LitElement) {
 
             if (res.ok && res.data) {
                 this._aiStatus = res.data;
-                if (input) input.value = '';
+                if (input) input.value = this._aiKeyMask(res.data);
 
                 // The key's own shape says which provider it belongs to, so the provider field is
                 // set from it - that is what makes pasting a key enough on its own.
@@ -2945,6 +2965,46 @@ export class ImobisoftSearchWorkspace extends UmbElementMixin(LitElement) {
             : !!search.enabled;
     }
 
+    /**
+     * How the saved key is shown in the API Key box: dots and its last four characters. The key
+     * itself never comes back from the server, only that hint.
+     */
+    _aiKeyMask(status) {
+        const tail = String(status?.hint || '').replace(/^•+/, '');
+        return '••••••••••••' + tail;
+    }
+
+    /** True when any AI on the profile is switched on - the text tools or AI in search. */
+    _aiAnyEnabled(ai) {
+        return !!ai?.enabled || this._aiSearchEnabled(ai);
+    }
+
+    /**
+     * The master switch: turns the text tools and AI in search on or off together and saves.
+     * Which individual features run is still decided by their own settings below.
+     */
+    async _setAiMaster(on) {
+        const profile = this._currentProfile;
+        if (!profile) return;
+
+        if (!profile.rules.ai) profile.rules.ai = {};
+        if (!profile.rules.ai.search) profile.rules.ai.search = {};
+
+        profile.rules.ai.enabled = on;
+        profile.rules.ai.search.enabled = on;
+
+        this._aiBusy = true;
+        this.requestUpdate();
+
+        try {
+            // Reports its own success or failure.
+            await this._saveCurrentProfile();
+        } finally {
+            this._aiBusy = false;
+            this.requestUpdate();
+        }
+    }
+
     _renderAiTab(p) {
         this._ensureProfileStructure(p);
 
@@ -2966,16 +3026,39 @@ export class ImobisoftSearchWorkspace extends UmbElementMixin(LitElement) {
                     <div class="field-right-box">
                         <div class="field-box-header">
                             <span class="field-type-tag">${current ? current.name : 'Provider'}</span>
-                            <span class="field-count-pill">${status.hasKey ? `Key set ${status.hint || ''}` : 'No key yet'}</span>
+                            ${status.hasKey ? html`
+                                <!-- The master switch, beside the key it depends on: one press turns
+                                     every AI feature on this profile on or off. The key and every
+                                     setting below are kept either way. -->
+                                <div class="sp-row" title="Turns the text tools and AI in search on or off together">
+                                    <label class="switch switch-sm">
+                                        <input type="checkbox"
+                                               .checked=${this._aiAnyEnabled(ai)}
+                                               ?disabled=${this._aiBusy}
+                                               @change=${e => this._setAiMaster(e.target.checked)}>
+                                        <span class="slider round"></span>
+                                    </label>
+                                    <span class="field-count-pill">${this._aiAnyEnabled(ai) ? 'AI Enabled' : 'AI Disabled'}</span>
+                                </div>
+                            ` : html`
+                                <span class="field-count-pill">No key yet</span>
+                            `}
                         </div>
                         <div class="field-box-content is-stacked">
                             <div class="form-group">
                                 <label class="sp-label">API Key</label>
                                 <div class="sp-input-row">
-                                    <input type="password"
+                                    <!-- The saved key stays visible here, masked: only its last four
+                                         characters ever come back from the server. Clicking in clears
+                                         it for a replacement; leaving it empty puts it back. -->
+                                    <input type="text"
                                            id="imobisoft-ai-key"
                                            class="sp-input"
                                            autocomplete="off"
+                                           spellcheck="false"
+                                           .value=${status.hasKey ? this._aiKeyMask(status) : ''}
+                                           @focus=${e => { if (e.target.value === this._aiKeyMask(status)) e.target.value = ''; }}
+                                           @blur=${e => { if (!e.target.value.trim() && status.hasKey) e.target.value = this._aiKeyMask(status); }}
                                            placeholder=${status.hasKey ? 'Paste a new key to replace' : 'sk-… / AIza… / gsk_…'}>
                                     <button class="btn btn-primary" ?disabled=${this._aiBusy} @click=${() => this._saveAiKey()}>
                                         ${this._aiBusy ? 'Working…' : 'Save Key'}
@@ -3820,7 +3903,7 @@ export class ImobisoftSearchWorkspace extends UmbElementMixin(LitElement) {
                                     <strong>Min Length:</strong> ${matching.minimumQueryLength ?? 2} chars
                                 </span>
                                 <span class="selected-chip ${matching.allTermsMustMatch ? 'chip-success' : 'chip-muted'}">
-                                    ${matching.allTermsMustMatch ? '✓ All Terms Required' : '✕ Any Term Matches'}
+                                    ${matching.allTermsMustMatch ? '✓ Exact Phrase Only' : '✕ Words Matched Separately'}
                                 </span>
                                 <span class="selected-chip ${matching.keepSearchTerm !== false ? 'chip-success' : 'chip-muted'}">
                                     ${matching.keepSearchTerm !== false ? '✓ Term Kept In Box' : '✕ Box Cleared'}
@@ -3864,7 +3947,6 @@ export class ImobisoftSearchWorkspace extends UmbElementMixin(LitElement) {
                     </div>
                 </div>
 
-                ${this._advanced('stop words and synonyms', html`
                 <!-- 3. Stop Words -->
                 <div class="mf-field">
                     <div class="field-left-info">
@@ -3929,7 +4011,6 @@ export class ImobisoftSearchWorkspace extends UmbElementMixin(LitElement) {
                         </div>
                     </div>
                 </div>
-                `)}
             </div>
         `;
     }
@@ -5873,18 +5954,25 @@ export class ImobisoftSearchWorkspace extends UmbElementMixin(LitElement) {
         `;
     }
 
+    /** The profile's combine operator as 'or' or 'and' - anything else reads as 'or'. */
+    _operatorOf(value) {
+        const op = String(value || 'or').toLowerCase();
+        return op === 'and' ? 'and' : 'or';
+    }
+
     _renderMatchParametersSidePanelBody(d) {
         return html`
             <div class="sp-multi-choice-layout">
                 <div class="sp-group">
                     <label class="sp-label">Default Combine Operator</label>
                     <select class="sp-select"
-                            .value=${d.defaultOperator}
+                            .value=${this._operatorOf(d.defaultOperator)}
+                            @input=${e => { d.defaultOperator = e.target.value; }}
                             @change=${e => { d.defaultOperator = e.target.value; this.requestUpdate(); }}>
-                        <option value="or" ?selected=${String(d.defaultOperator) === 'or'}>OR (Any field/term matches - Broadest results)</option>
-                        <option value="and" ?selected=${String(d.defaultOperator) === 'and'}>AND (All terms must match - Strict results)</option>
+                        <option value="or" ?selected=${this._operatorOf(d.defaultOperator) === 'or'}>OR (Any word matches - Broadest results)</option>
+                        <option value="and" ?selected=${this._operatorOf(d.defaultOperator) === 'and'}>AND (Every word must match, in any field - Strict results)</option>
                     </select>
-                    <span class="sp-hint">Defines how multiple search words are joined in the underlying query parser.</span>
+                    <span class="sp-hint">How separate words are matched. For an exact phrase, switch on All Terms Must Match below - it overrides this.</span>
                 </div>
 
                 <div class="sp-group">
@@ -5922,7 +6010,7 @@ export class ImobisoftSearchWorkspace extends UmbElementMixin(LitElement) {
                 <div class="sp-toggle-row" style="margin-top: 14px; margin-bottom: 14px;">
                     <div class="sp-toggle-info">
                         <span class="sp-toggle-title">All Terms Must Match</span>
-                        <span class="sp-toggle-desc">Require every single word in multi-word queries to appear in matching documents.</span>
+                        <span class="sp-toggle-desc">Exact phrase: only content containing the whole search, word for word and in the order typed. "my home" finds "my home" - never "my" or "home" on their own.</span>
                     </div>
                     <label class="switch switch-sm">
                         <input type="checkbox"

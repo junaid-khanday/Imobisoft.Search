@@ -39,6 +39,13 @@ public sealed class ImobisoftSearchPageViewModel
     public bool KeepSearchTerm { get; set; } = true;
 
     /// <summary>
+    /// True when the profile matches the search as an exact phrase (Matching > Default Combine
+    /// Operator = PHRASE), so a view highlighting titles itself marks the phrase as one run rather
+    /// than each word on its own.
+    /// </summary>
+    public bool MatchPhrase { get; set; }
+
+    /// <summary>
     /// Whether a result is labelled with what kind of thing it is, and in what words. From the
     /// profile's result rules.
     /// </summary>

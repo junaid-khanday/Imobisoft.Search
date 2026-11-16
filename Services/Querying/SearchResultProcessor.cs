@@ -1367,7 +1367,20 @@ internal sealed partial class SearchResultProcessor
         // highlight has to do the same: anchor the literal word and let any tail continue.
         // Matching the bare word alone leaves prefix-matched documents - where the exact spelling
         // never occurs - with a snippet but nothing marked inside it.
-        var pattern = string.Join("|", words.Select(w => Regex.Escape(w) + "\\w*"));
+        //
+        // Always from the start of a word, though: without the leading boundary "is" was marked
+        // inside "this" and "crisis". And a short word is marked only where it stands whole, the
+        // same way the query matches it - see LuceneSyntax.MinimumExpandableLength.
+        var pattern = string.Join("|", words.Select(w =>
+            "\\b" + Regex.Escape(w)
+            + (w.Length < LuceneSyntax.MinimumExpandableLength ? "\\b" : "\\w*")));
+
+        // A phrase search marks the phrase as one run - "what is ecom" - and not each word
+        // wherever it happens to appear on its own.
+        if (plan.PhraseWords.Count > 0)
+        {
+            pattern = "\\b" + string.Join("\\W+", plan.PhraseWords.Select(Regex.Escape)) + "\\b";
+        }
         var matcher = new Regex(pattern, RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
 
         foreach (SearchResultItem item in items)
@@ -1436,13 +1449,39 @@ internal sealed partial class SearchResultProcessor
             }
         }
 
-        // Null rather than a short field or the document's own name.
+        if (containingTerm is not null)
+        {
+            return containingTerm;
+        }
+
+        // The match is in short text - a heading, a card title, a link label - rather than prose.
+        // Showing it is still better than the page description: a description that mentions only
+        // one of the searched words makes a correct match look wrong ("cocoa farming" found in a
+        // card title, but the description under the result only says "cocoa").
         //
-        // The old fallbacks produced the worst snippet there is: a page called "Home", matched on
-        // its name, rendered as "...Home..." - the search term, two sets of ellipses, and no
-        // sentence around it. That is strictly less use than the page's description, which is where
-        // the view goes when there is no snippet, so the honest answer here is to have none.
-        return containingTerm;
+        // The page's own name is still never used - the title above the snippet already shows it,
+        // and "...Home..." under a page called Home is the term back with no context.
+        string? shortMatch = null;
+
+        foreach (var fieldName in plan.Indexes.SelectMany(x => x.Fields).Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (IsNameField(fieldName))
+            {
+                continue;
+            }
+
+            var value = FlattenStructuredValue(FieldValue(item, fieldName));
+
+            if (!string.IsNullOrWhiteSpace(value)
+                && matcher.IsMatch(value)
+                && !string.Equals(value.Trim(), item.Name?.Trim(), StringComparison.OrdinalIgnoreCase)
+                && (shortMatch is null || value.Length > shortMatch.Length))
+            {
+                shortMatch = value;
+            }
+        }
+
+        return shortMatch;
     }
 
     /// <summary>
@@ -1453,6 +1492,16 @@ internal sealed partial class SearchResultProcessor
     /// around it. Below this it is not a snippet, it is the search term.
     /// </para>
     /// </summary>
+    /// <summary>Fields holding the document's name, which the result title already shows.</summary>
+    private static bool IsNameField(string fieldName)
+    {
+        var bare = fieldName.Split('_')[0];
+
+        return bare.Equals(ImobisoftSearchConstants.IndexFields.NodeName, StringComparison.OrdinalIgnoreCase)
+               || bare.Equals(ImobisoftSearchConstants.IndexFields.SystemNodeName.TrimStart('_'), StringComparison.OrdinalIgnoreCase)
+               || fieldName.Equals(ImobisoftSearchConstants.IndexFields.SystemNodeName, StringComparison.OrdinalIgnoreCase);
+    }
+
     private static bool IsReadable(string value)
     {
         var words = 0;

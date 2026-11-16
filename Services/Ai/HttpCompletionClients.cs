@@ -15,6 +15,8 @@ public abstract class HttpCompletionClientBase
     private readonly IHttpClientFactory _httpClientFactory;
     private readonly ILogger _logger;
 
+    protected ILogger Logger => _logger;
+
     protected HttpCompletionClientBase(IHttpClientFactory httpClientFactory, ILogger logger)
     {
         _httpClientFactory = httpClientFactory;
@@ -260,18 +262,72 @@ public sealed class OpenAiCompatibleCompletionClient : HttpCompletionClientBase,
         // cancel any request still in flight.
         HttpClient http = CreateClient();
 
-        AiCompletionResult result = await PostAsync(http, request, "max_tokens", cancellationToken);
+        // A limit this model has already told us about is applied up front, so only the first
+        // request to it ever pays for the rejection below.
+        request = WithinKnownLimit(request);
+
+        var tokenField = "max_tokens";
+        AiCompletionResult result = await PostAsync(http, request, tokenField, cancellationToken);
 
         // Several newer models reject max_tokens and want max_completion_tokens instead. Rather than
         // keeping a list of which ones, the first rejection is taken as the answer and the request
         // is re-sent the other way.
         if (!result.Ok && result.Error.Contains("max_completion_tokens", StringComparison.OrdinalIgnoreCase))
         {
-            return await PostAsync(http, request, "max_completion_tokens", cancellationToken);
+            tokenField = "max_completion_tokens";
+            result = await PostAsync(http, request, tokenField, cancellationToken);
+        }
+
+        // Models cap their reply length, and some well below the profile's Max Output Tokens -
+        // Groq: "`max_tokens` must be less than or equal to `512`". The cap is read out of the
+        // rejection, remembered for this model, and the request re-sent within it.
+        if (!result.Ok && TryReadTokenCap(result.Error, out var cap) && cap < request.MaxOutputTokens)
+        {
+            KnownTokenCaps[CapKey(request.Target)] = cap;
+
+            Logger.LogInformation(
+                "{Provider} model {Model} accepts at most {Cap} output tokens; retrying within that limit.",
+                request.Target.DisplayName,
+                request.Target.Model,
+                cap);
+
+            result = await PostAsync(http, WithMaxTokens(request, cap), tokenField, cancellationToken);
         }
 
         return result;
     }
+
+    /// <summary>Output-token caps providers have reported, per provider and model.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> KnownTokenCaps =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private static readonly System.Text.RegularExpressions.Regex TokenCapPattern = new(
+        @"max_(?:completion_)?tokens`?\s+must\s+be\s+(?:less\s+than\s+or\s+equal\s+to|<=)\s+`?(\d+)",
+        System.Text.RegularExpressions.RegexOptions.IgnoreCase | System.Text.RegularExpressions.RegexOptions.CultureInvariant);
+
+    private static string CapKey(AiResolvedTarget target) => target.Provider + "|" + target.Model;
+
+    private static bool TryReadTokenCap(string error, out int cap)
+    {
+        cap = 0;
+        System.Text.RegularExpressions.Match match = TokenCapPattern.Match(error ?? string.Empty);
+
+        return match.Success && int.TryParse(match.Groups[1].Value, out cap) && cap > 0;
+    }
+
+    private static AiCompletionRequest WithinKnownLimit(AiCompletionRequest request)
+        => KnownTokenCaps.TryGetValue(CapKey(request.Target), out var cap) && cap < request.MaxOutputTokens
+            ? WithMaxTokens(request, cap)
+            : request;
+
+    private static AiCompletionRequest WithMaxTokens(AiCompletionRequest request, int maxTokens) => new()
+    {
+        SystemPrompt = request.SystemPrompt,
+        UserText = request.UserText,
+        Target = request.Target,
+        ApiKey = request.ApiKey,
+        MaxOutputTokens = maxTokens,
+    };
 
     private Task<AiCompletionResult> PostAsync(
         HttpClient http,
@@ -342,6 +398,15 @@ public sealed class OpenAiCompatibleCompletionClient : HttpCompletionClientBase,
         foreach (JsonElement entry in data.EnumerateArray())
         {
             if (!entry.TryGetProperty("id", out JsonElement id) || id.GetString() is not { } value)
+            {
+                continue;
+            }
+
+            // The list mixes chat models with ones that cannot write text at all - safety
+            // classifiers (llama-prompt-guard caps replies at 512 tokens and only answers
+            // safe/unsafe), speech, embeddings, images. Offering them is how a profile ends up
+            // pointed at a model that fails every request.
+            if (!AiProviderCatalog.IsChatModel(value))
             {
                 continue;
             }

@@ -46,9 +46,16 @@ internal static class LuceneSyntax
     /// </summary>
     public static string EscapeFieldName(string field) => EscapeTerm(field);
 
+    /// <summary>Shortest word that is ever expanded by prefix, wildcard or fuzzy matching.</summary>
+    public const int MinimumExpandableLength = 3;
+
     /// <summary>Applies a match mode to an already-escaped term.</summary>
     public static string ApplyMatchMode(string escapedTerm, FieldMatchMode mode, float fuzziness)
-        => mode switch
+        // A one- or two-letter word is matched as itself. As a prefix "is" matches issued and
+        // island, and fuzzily it matches in, it and if - none of which the visitor typed.
+        => escapedTerm.Replace("\\", string.Empty).Length < MinimumExpandableLength
+            ? escapedTerm
+            : mode switch
         {
             FieldMatchMode.Prefix => escapedTerm + "*",
             FieldMatchMode.Wildcard => "*" + escapedTerm + "*",

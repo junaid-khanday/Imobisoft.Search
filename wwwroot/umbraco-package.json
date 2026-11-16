@@ -1,7 +1,7 @@
 {
   "$schema": "../../umbraco-package-schema.json",
   "name": "Imobisoft.Search",
-  "version": "1.0.0",
+  "version": "1.0.7",
   "extensions": [
     {
       "type": "section",
@@ -17,7 +17,7 @@
       "type": "dashboard",
       "alias": "Imobisoft.Search.Dashboard",
       "name": "Imobisoft Search Dashboard",
-      "element": "/App_Plugins/Imobisoft.Search/workspace.js",
+      "element": "/App_Plugins/Imobisoft.Search/workspace.js?v=1.0.7",
       "elementName": "imobisoft-search-workspace",
       "meta": {
         "label": "Search",

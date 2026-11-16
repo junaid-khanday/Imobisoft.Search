@@ -128,6 +128,24 @@
         return !element.querySelector('header, nav, footer, [role="banner"], [role="navigation"]');
     }
 
+    /*
+        Puts the page into the chosen content area. Where the site's own search was stood down
+        inside that area, the page takes its place - right under the site's banner, ahead of
+        anything the site renders after its search - rather than being added at the very end,
+        below quick links and other trailing content.
+    */
+    function put(host, target) {
+        var replaced = target.querySelector('[data-imobisoft-replaced]');
+
+        if (replaced && replaced !== host && !replaced.contains(host) && !host.contains(replaced)) {
+            replaced.parentNode.insertBefore(host, replaced);
+
+            return;
+        }
+
+        target.appendChild(host);
+    }
+
     function place(host) {
         var selectors = (host.getAttribute('data-container') || '').split(',');
 
@@ -160,7 +178,7 @@
                 }
 
                 if (isContent(target)) {
-                    target.appendChild(host);
+                    put(host, target);
 
                     return;
                 }
@@ -174,7 +192,7 @@
             }
 
             if (fallback) {
-                fallback.appendChild(host);
+                put(host, fallback);
 
                 return;
             }

@@ -395,7 +395,7 @@ else
         .imobisoft-result-meta {
             display: flex;
             flex-wrap: wrap;
-            gap: 4px 24px;
+            gap: 4px 12px;
             margin-top: 1.5em;
             font-size: 16px;
             color: var(--imobisoft-muted);
@@ -766,18 +766,74 @@ else
                            quieter than the last, so a list of them is read by scanning the names. *@
                         @foreach (SearchResultItem item in response.Results)
                         {
+                            @* One line each, every result alike - before searching, after it, and
+                               on cards added by Load More:
+
+                                   PAGE
+                                   What is ECOM
+                                   ...ECOM is a global commodity...
+                                   12 Mar 2025  PAGE   (or PDF for a document)
+                            *@
+                            var isMedia = string.Equals(item.IndexType, ImobisoftSearchConstants.IndexTypes.Media, StringComparison.OrdinalIgnoreCase);
+                            var isVideo = (item.ContentTypeAlias ?? string.Empty).Contains("video", StringComparison.OrdinalIgnoreCase);
+
+                            // The type line: the profile's wording when it gives one, otherwise a
+                            // plain word a visitor understands rather than an internal alias.
+                            var typeLabel = Model.TypeLabels.Hidden
+                                ? string.Empty
+                                : Model.TypeLabels.HasLabel(item.ContentTypeAlias, item.IndexType)
+                                    ? Model.ResultTypeLabel(item)
+                                    : isMedia
+                                        ? (isVideo ? "Video" : "Document")
+                                        : string.Equals(item.IndexType, ImobisoftSearchConstants.IndexTypes.Member, StringComparison.OrdinalIgnoreCase)
+                                            ? "Member"
+                                            : "Page";
+
+                            // A file's extension (PDF, DOCX) beside its date. Not for videos.
+                            var extension = string.Empty;
+                            if (isMedia && !isVideo)
+                            {
+                                if (item.Fields.TryGetValue("umbracoExtension", out var storedExtension) && !string.IsNullOrWhiteSpace(storedExtension))
+                                {
+                                    extension = storedExtension.Trim().TrimStart('.');
+                                }
+                                else if (!string.IsNullOrWhiteSpace(item.Url))
+                                {
+                                    extension = System.IO.Path.GetExtension(item.Url.Split('?', '#')[0]).TrimStart('.');
+                                }
+                            }
+
+                            // The last-updated date when the item changed after the day it was
+                            // created, otherwise the created date. The parsed value, never the
+                            // index's own tick count.
+                            DateTime? shownDate = item.UpdateDate is { } updated
+                                                  && (item.CreateDate is null || updated.Date > item.CreateDate.Value.Date)
+                                ? item.UpdateDate
+                                : item.CreateDate;
+
+                            // After the "|" on the date line: the file type for a document (PDF),
+                            // otherwise what the result is (PAGE, VIDEO...).
+                            var kind = extension.Length > 0 ? extension.ToUpperInvariant() : typeLabel.ToUpperInvariant();
+
                             <li class="imobisoft-result-card @(item.IsBestBet ? "is-bestbet" : "")">
-                                <div class="imobisoft-result-header">
-                                    @if (item.IsBestBet)
-                                    {
-                                        <span class="imobisoft-badge imobisoft-badge-bestbet">Pinned best bet</span>
-                                    }
-                                </div>
+                                @if (item.IsBestBet || typeLabel.Length > 0)
+                                {
+                                    <div class="imobisoft-result-header">
+                                        @if (typeLabel.Length > 0)
+                                        {
+                                            <span class="imobisoft-badge">@typeLabel</span>
+                                        }
+                                        @if (item.IsBestBet)
+                                        {
+                                            <span class="imobisoft-badge imobisoft-badge-bestbet">Pinned best bet</span>
+                                        }
+                                    </div>
+                                }
 
                                 <h3 class="imobisoft-result-title">
                                     @if (!string.IsNullOrWhiteSpace(item.Url))
                                     {
-                                        <a href="@item.Url">@item.Name</a>
+                                        <a href="@item.Url" target="@(extension.Length > 0 ? "_blank" : null)">@item.Name</a>
                                     }
                                     else
                                     {
@@ -785,68 +841,29 @@ else
                                     }
                                 </h3>
 
-                                @if (!string.IsNullOrWhiteSpace(item.Url))
-                                {
-                                    <div class="imobisoft-result-path">@item.Url</div>
-                                }
-
-                                @* The sentence that matched, or - when nothing did, which is every
-                                   result before a visitor has typed - what the page says about
-                                   itself. A result with nothing under its name tells a visitor
-                                   nothing about whether to click it. *@
+                                @* The sentence that matched, or - before a visitor has typed - what
+                                   the page says about itself. *@
                                 @if (!string.IsNullOrWhiteSpace(item.Highlight))
                                 {
-                                    @* The engine HTML-encodes the snippet and leaves only the
-                                       configured highlight tag intact, so this is safe as markup. *@
+                                    @* HTML-encoded by the engine except for the configured highlight tag. *@
                                     <div class="imobisoft-result-snippet">@Html.Raw(item.Highlight)</div>
                                 }
                                 else if (Model.Excerpt(item) is { Length: > 0 } excerpt)
                                 {
-                                    @* Plain text by the time it reaches here - markup stripped,
-                                       structured values flattened - so it is printed, not raw.
-
-                                       Read through Excerpt rather than straight off Summary, which
-                                       is what keeps block editor leftovers off the page: a profile
-                                       pointed at a raw block property would otherwise print
-                                       ["Home page-square text layout"] under the result name. *@
+                                    @* Read through Excerpt so block editor leftovers never reach the page. *@
                                     <div class="imobisoft-result-snippet">@excerpt</div>
                                 }
 
-                                @* Below the description, on a line of its own: the date is context
-                                   for what was just read, not a label on the result. The document
-                                   type stays off a content page - "landing" is an internal alias
-                                   and means nothing to a visitor - but is kept for media and
-                                   members, where it is the one thing that tells a result apart
-                                   from a page. *@
-                                @{
-                                    var showType = Model.ShowResultType(item);
-
-                                    // Decided before the element is opened, because Razor leaves
-                                    // whitespace inside it - so an empty row would not match
-                                    // :empty and would show as a blank gap under the description.
-                                    var hasMeta = item.CreateDate is not null
-                                                  || (showType && (!string.IsNullOrWhiteSpace(item.ContentTypeAlias)
-                                                                   || !string.IsNullOrWhiteSpace(item.IndexType)))
-                                                  || (showType && !string.IsNullOrWhiteSpace(item.Culture));
-                                }
-
-                                @if (hasMeta)
+                                @if (shownDate is not null || kind.Length > 0)
                                 {
                                     <div class="imobisoft-result-meta">
-                                        @* The parsed date, never the index's own value for it: that
-                                           is written as a tick count and reads as an id. *@
-                                        @if (item.CreateDate is { } created)
+                                        @if (shownDate is not null)
                                         {
-                                            <span class="imobisoft-result-date">@created.ToString("dd MMM yyyy")</span>
+                                            <span class="imobisoft-result-date">@shownDate.Value.ToString("dd MMM yyyy")</span>
                                         }
-                                        @if (showType
-                                             && (!string.IsNullOrWhiteSpace(item.ContentTypeAlias) || !string.IsNullOrWhiteSpace(item.IndexType)))
+                                        @if (kind.Length > 0)
                                         {
-                                            <span class="imobisoft-result-type">@Model.ResultTypeLabel(item)</span>
-                                        }
-                                        @if (showType && !string.IsNullOrWhiteSpace(item.Culture))
-                                        {
-                                            <span class="imobisoft-result-culture">@item.Culture</span>
+                                            <span class="imobisoft-result-type">@kind</span>
                                         }
                                     </div>
                                 }
